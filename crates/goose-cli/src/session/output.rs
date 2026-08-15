@@ -1050,9 +1050,10 @@ fn hyperlinks_enabled(param: Option<&str>, get: impl Fn(&str) -> Option<String>)
     }
 }
 
-/// Heuristic OSC 8 support detection from environment variables alone,
-/// mirroring what the `supports-hyperlinks` crate checks. `FORCE_HYPERLINK`
-/// is honored first as the explicit escape hatch.
+/// Heuristic OSC 8 support detection from the environment alone, with
+/// `FORCE_HYPERLINK` as the explicit escape hatch. `TERM_PROGRAM` is checked
+/// last: an embedder reports itself, while the terminfo name and the
+/// shell-integration variables name the engine it embeds.
 fn detect_hyperlink_support(get: impl Fn(&str) -> Option<String>) -> bool {
     if let Some(force) = get("FORCE_HYPERLINK") {
         return force != "0";
@@ -1066,7 +1067,13 @@ fn detect_hyperlink_support(get: impl Fn(&str) -> Option<String>) -> bool {
     {
         return true;
     }
-    if matches!(get("TERM").as_deref(), Some("xterm-kitty")) {
+    if matches!(
+        get("TERM").as_deref(),
+        Some("xterm-ghostty" | "ghostty" | "xterm-kitty")
+    ) {
+        return true;
+    }
+    if get("GHOSTTY_RESOURCES_DIR").is_some() || get("GHOSTTY_BIN_DIR").is_some() {
         return true;
     }
     matches!(
@@ -2192,8 +2199,7 @@ mod tests {
 
     #[test]
     fn detection_rejects_unknown_and_plain_term_programs() {
-        // Supacode embeds libghostty but reports its own TERM_PROGRAM.
-        for term_program in ["supacode", "Apple_Terminal", "tmux"] {
+        for term_program in ["some-embedder", "Apple_Terminal", "tmux"] {
             assert!(
                 !hyperlinks_enabled(None, env_with(&[("TERM_PROGRAM", term_program)])),
                 "TERM_PROGRAM={term_program}"
@@ -2228,6 +2234,30 @@ mod tests {
         assert!(hyperlinks_enabled(
             None,
             env_with(&[("TERM", "xterm-kitty")])
+        ));
+    }
+
+    #[test]
+    fn detection_recognizes_engine_terminfo_behind_an_unknown_embedder() {
+        assert!(hyperlinks_enabled(
+            None,
+            env_with(&[("TERM", "xterm-ghostty"), ("TERM_PROGRAM", "some-embedder"),])
+        ));
+    }
+
+    #[test]
+    fn detection_recognizes_engine_shell_integration_when_term_is_rewritten() {
+        assert!(hyperlinks_enabled(
+            None,
+            env_with(&[
+                ("TERM", "xterm-256color"),
+                ("TERM_PROGRAM", "some-embedder"),
+                ("GHOSTTY_RESOURCES_DIR", "/Applications/E.app/ghostty"),
+            ])
+        ));
+        assert!(hyperlinks_enabled(
+            None,
+            env_with(&[("GHOSTTY_BIN_DIR", "/Applications/E.app/Contents/MacOS")])
         ));
     }
 
