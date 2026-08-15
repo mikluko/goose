@@ -1149,11 +1149,12 @@ fn highlight_markdown(content: &str, theme: &str) -> Vec<u8> {
         let input =
             bat::Input::from_reader(Box::new(std::io::Cursor::new(content.as_bytes().to_vec())));
         let mut buf: Vec<u8> = Vec::new();
-        let mut handle = OutputHandle::IoWrite(&mut buf);
-        controller
-            .run(vec![input.into()], Some(&mut handle))
-            .unwrap();
-        drop(handle);
+        {
+            let mut handle = OutputHandle::IoWrite(&mut buf);
+            controller
+                .run(vec![input.into()], Some(&mut handle))
+                .unwrap();
+        }
         buf
     })
 }
@@ -1185,14 +1186,16 @@ fn scan_links(text: &str) -> Vec<LinkSpan> {
                 in_fence = false;
                 region_start = pos + line.len();
             } else {
-                scan_link_region(&text[region_start..pos], region_start, &mut spans);
+                let region = text.get(region_start..pos).unwrap_or_default();
+                scan_link_region(region, region_start, &mut spans);
                 in_fence = true;
             }
         }
         pos += line.len();
     }
     if !in_fence {
-        scan_link_region(&text[region_start..], region_start, &mut spans);
+        let region = text.get(region_start..).unwrap_or_default();
+        scan_link_region(region, region_start, &mut spans);
     }
     spans
 }
@@ -1278,7 +1281,7 @@ fn parse_link_at(text: &str, open: usize) -> Option<LinkSpan> {
     if j >= b.len() || j == dest_start {
         return None;
     }
-    let destination = &text[dest_start..j];
+    let destination = text.get(dest_start..j)?;
     let url = destination
         .split(|c: char| c.is_ascii_whitespace())
         .next()?;
@@ -2245,8 +2248,11 @@ mod tests {
         assert_eq!(spans.len(), 1);
         let span = &spans[0];
         assert_eq!(span.url, "https://example.com/item/1");
-        assert_eq!(&text[span.open + 1..span.label_end], "the ticket");
-        assert_eq!(&text[span.end - 1..span.end], ")");
+        assert_eq!(
+            text.get(span.open + 1..span.label_end).unwrap(),
+            "the ticket"
+        );
+        assert_eq!(text.get(span.end - 1..span.end).unwrap(), ")");
     }
 
     #[test]
@@ -2292,7 +2298,10 @@ mod tests {
         let text = "[a [b] c](https://example.com)";
         let spans = scan_links(text);
         assert_eq!(spans.len(), 1);
-        assert_eq!(&text[spans[0].open + 1..spans[0].label_end], "a [b] c");
+        assert_eq!(
+            text.get(spans[0].open + 1..spans[0].label_end).unwrap(),
+            "a [b] c"
+        );
     }
 
     #[test]
