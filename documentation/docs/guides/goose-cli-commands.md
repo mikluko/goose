@@ -866,6 +866,27 @@ goose session --name use-custom-theme
 
 ---
 
+### Hyperlinks
+
+Markdown links in goose CLI responses are emitted as clickable [OSC 8 hyperlinks](https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda) when the terminal supports them, so a link shows its label alone and opens on click.
+
+**Configuration:**
+- `GOOSE_CLI_HYPERLINKS` controls the behavior: `on` forces hyperlinks, `off` keeps the plain markdown rendering, and `auto` (the default) detects support from the terminal's environment
+- The setting can live in the [configuration file](/docs/guides/config-files) or be set as an [environment variable](/docs/guides/environment-variables#session-management)
+- Detection reads variables such as `TERM_PROGRAM` and `FORCE_HYPERLINK`; set `GOOSE_CLI_HYPERLINKS=on` (or `FORCE_HYPERLINK=1`) if your terminal supports hyperlinks but is not recognized
+- With hyperlinks off or unsupported, links render as plain markdown, unchanged
+
+**Examples:**
+```bash
+# Force clickable links in a terminal the detection does not recognize
+export GOOSE_CLI_HYPERLINKS=on
+
+# Disable clickable links for the session
+export GOOSE_CLI_HYPERLINKS=off
+```
+
+---
+
 ## Navigation and Controls
 
 ### Keyboard Shortcuts
