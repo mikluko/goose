@@ -2995,7 +2995,8 @@ mod tests {
             .with_canonical_limits("openai")
             .with_temperature(Some(0.25))
             .with_toolshim(true)
-            .with_toolshim_model(Some("qwen2.5-coder".to_string()));
+            .with_toolshim_model(Some("qwen2.5-coder".to_string()))
+            .with_default_thinking_effort(Config::global().get_goose_thinking_effort());
 
         assert_eq!(switched.model_name, expected.model_name);
         assert_eq!(switched.context_limit, expected.context_limit);
@@ -3029,7 +3030,10 @@ mod tests {
         let switched = build_switched_model_config("openai", "gpt-5.4", &current).unwrap();
 
         assert_eq!(switched.model_name, current.model_name);
-        assert_ne!(switched.thinking_effort(), current.thinking_effort());
+        assert_eq!(
+            switched.thinking_effort(),
+            Config::global().get_goose_thinking_effort()
+        );
     }
 
     #[test]
