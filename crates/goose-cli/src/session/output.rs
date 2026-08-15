@@ -1015,6 +1015,75 @@ pub fn env_no_color() -> bool {
     std::env::var_os("NO_COLOR").is_none()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HyperlinkMode {
+    On,
+    Off,
+    Auto,
+}
+
+fn hyperlink_mode(param: Option<&str>) -> HyperlinkMode {
+    match param.map(str::trim).map(str::to_ascii_lowercase) {
+        Some(v) if matches!(v.as_str(), "on" | "true" | "1") => HyperlinkMode::On,
+        Some(v) if matches!(v.as_str(), "off" | "false" | "0") => HyperlinkMode::Off,
+        _ => HyperlinkMode::Auto,
+    }
+}
+
+/// Whether the CLI may emit OSC 8 hyperlinks for markdown links.
+///
+/// `GOOSE_CLI_HYPERLINKS` selects the mode: "on" forces hyperlinks, "off"
+/// disables them, and "auto" (the default, also used for unset or
+/// unrecognized values) detects support from the terminal's environment.
+pub fn terminal_supports_hyperlinks() -> bool {
+    let param = Config::global()
+        .get_param::<String>("GOOSE_CLI_HYPERLINKS")
+        .ok();
+    hyperlinks_enabled(param.as_deref(), |key| std::env::var(key).ok())
+}
+
+fn hyperlinks_enabled(param: Option<&str>, get: impl Fn(&str) -> Option<String>) -> bool {
+    match hyperlink_mode(param) {
+        HyperlinkMode::On => true,
+        HyperlinkMode::Off => false,
+        HyperlinkMode::Auto => detect_hyperlink_support(get),
+    }
+}
+
+/// Heuristic OSC 8 support detection from environment variables alone,
+/// mirroring what the `supports-hyperlinks` crate checks. `FORCE_HYPERLINK`
+/// is honored first as the explicit escape hatch.
+fn detect_hyperlink_support(get: impl Fn(&str) -> Option<String>) -> bool {
+    if let Some(force) = get("FORCE_HYPERLINK") {
+        return force != "0";
+    }
+    if get("WT_SESSION").is_some() || get("DOMTERM").is_some() || get("KONSOLE_VERSION").is_some() {
+        return true;
+    }
+    if get("VTE_VERSION")
+        .and_then(|v| v.parse::<u32>().ok())
+        .is_some_and(|v| v >= 5000)
+    {
+        return true;
+    }
+    if matches!(get("TERM").as_deref(), Some("xterm-kitty")) {
+        return true;
+    }
+    matches!(
+        get("TERM_PROGRAM").as_deref(),
+        Some(
+            "ghostty"
+                | "iTerm.app"
+                | "WezTerm"
+                | "vscode"
+                | "Hyper"
+                | "Tabby"
+                | "terminology"
+                | "rio"
+        )
+    )
+}
+
 fn print_markdown(content: &str, theme: Theme) {
     if std::io::stdout().is_terminal() {
         if let Some((before, table, after)) = extract_markdown_table(content) {
@@ -1763,5 +1832,109 @@ mod tests {
             json!({"top_up_url": "https://router.tetrate.ai/billing"}),
         );
         assert_eq!(get_credits_top_up_url(&message), None);
+    }
+
+    fn env_with<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn hyperlink_mode_parses_explicit_on_off_and_defaults_to_auto() {
+        assert_eq!(hyperlink_mode(Some("on")), HyperlinkMode::On);
+        assert_eq!(hyperlink_mode(Some("TRUE")), HyperlinkMode::On);
+        assert_eq!(hyperlink_mode(Some(" 1 ")), HyperlinkMode::On);
+        assert_eq!(hyperlink_mode(Some("off")), HyperlinkMode::Off);
+        assert_eq!(hyperlink_mode(Some("False")), HyperlinkMode::Off);
+        assert_eq!(hyperlink_mode(Some("0")), HyperlinkMode::Off);
+        assert_eq!(hyperlink_mode(Some("auto")), HyperlinkMode::Auto);
+        assert_eq!(hyperlink_mode(Some("bogus")), HyperlinkMode::Auto);
+        assert_eq!(hyperlink_mode(Some("")), HyperlinkMode::Auto);
+        assert_eq!(hyperlink_mode(None), HyperlinkMode::Auto);
+    }
+
+    #[test]
+    fn hyperlink_knob_overrides_detection_both_ways() {
+        assert!(hyperlinks_enabled(Some("on"), |_| None));
+        assert!(!hyperlinks_enabled(
+            Some("off"),
+            env_with(&[("TERM_PROGRAM", "ghostty")])
+        ));
+    }
+
+    #[test]
+    fn force_hyperlink_is_the_escape_hatch() {
+        assert!(hyperlinks_enabled(
+            None,
+            env_with(&[("FORCE_HYPERLINK", "1")])
+        ));
+        assert!(!hyperlinks_enabled(
+            None,
+            env_with(&[("FORCE_HYPERLINK", "0"), ("TERM_PROGRAM", "ghostty")])
+        ));
+    }
+
+    #[test]
+    fn detection_recognizes_term_programs_with_osc8_support() {
+        for term_program in [
+            "ghostty",
+            "iTerm.app",
+            "WezTerm",
+            "vscode",
+            "Hyper",
+            "Tabby",
+            "terminology",
+            "rio",
+        ] {
+            assert!(
+                hyperlinks_enabled(None, env_with(&[("TERM_PROGRAM", term_program)])),
+                "TERM_PROGRAM={term_program}"
+            );
+        }
+    }
+
+    #[test]
+    fn detection_rejects_unknown_and_plain_term_programs() {
+        // Supacode embeds libghostty but reports its own TERM_PROGRAM.
+        for term_program in ["supacode", "Apple_Terminal", "tmux"] {
+            assert!(
+                !hyperlinks_enabled(None, env_with(&[("TERM_PROGRAM", term_program)])),
+                "TERM_PROGRAM={term_program}"
+            );
+        }
+        assert!(!hyperlinks_enabled(None, |_| None));
+    }
+
+    #[test]
+    fn detection_uses_vte_version_konsole_windows_terminal_and_kitty() {
+        assert!(hyperlinks_enabled(
+            None,
+            env_with(&[("VTE_VERSION", "5000")])
+        ));
+        assert!(!hyperlinks_enabled(
+            None,
+            env_with(&[("VTE_VERSION", "4999")])
+        ));
+        assert!(!hyperlinks_enabled(
+            None,
+            env_with(&[("VTE_VERSION", "not-a-number")])
+        ));
+        assert!(hyperlinks_enabled(
+            None,
+            env_with(&[("KONSOLE_VERSION", "1")])
+        ));
+        assert!(hyperlinks_enabled(
+            None,
+            env_with(&[("WT_SESSION", "guid")])
+        ));
+        assert!(hyperlinks_enabled(None, env_with(&[("DOMTERM", "1")])));
+        assert!(hyperlinks_enabled(
+            None,
+            env_with(&[("TERM", "xterm-kitty")])
+        ));
     }
 }
