@@ -10,6 +10,7 @@ activities:
   - Validate shell command execution and error handling
   - Validate Azure AI Foundry provider routing and deployment aliases
   - Analyze code structure and parsing capabilities
+  - Validate terminal hyperlink rendering for markdown links (OSC 8)
   - Test extension discovery and management
   - Test load tool for knowledge injection and discovery
   - Test delegate tool for task delegation (sync and async)
@@ -157,6 +158,17 @@ prompt: |
   3. Test directory-wide analysis
   4. Test symbol focus and call graphs
   5. Verify LOC, function, and class counting
+
+  ### Terminal Hyperlink Rendering
+  The CLI renders markdown links as OSC 8 hyperlinks (label alone, clickable) when the
+  terminal supports them, and as the unchanged `[label](url)` source when it does not.
+  GOOSE_CLI_HYPERLINKS=on|off|auto overrides detection.
+  1. Include this link verbatim in a terminal-visible reply:
+     `See [the goose repository](https://github.com/aaif-goose/goose) for the source.`
+  2. The emitted bytes are what is under test: one OSC 8 open/close pair around the label
+     with hyperlinks on, no OSC 8 bytes with them off. You cannot observe your own escape
+     sequences, so record this check as validated by the harness capturing the run's
+     output, not as self-observed.
 
   ### Azure AI Foundry Provider Validation
   When running from a goose source checkout:
