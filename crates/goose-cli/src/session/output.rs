@@ -1174,13 +1174,15 @@ struct LinkSpan {
     open: usize,
     label_end: usize,
     end: usize,
-    url: String,
+    /// The destination, when it is one a terminal can open. A relative or
+    /// non-http(s) destination leaves this `None`: the link still renders as
+    /// its label, but carries no OSC 8, since a terminal hands the destination
+    /// to the system opener and has no base to resolve it against.
+    url: Option<String>,
 }
 
-/// Finds inline http(s) links in markdown source, skipping inline code spans
-/// and fenced code blocks, where a link is literal text. Relative and
-/// non-http(s) destinations are skipped: a terminal hands the destination to
-/// the system opener, which has no base to resolve them against.
+/// Finds inline links in markdown source, skipping inline code spans and
+/// fenced code blocks, where a link is literal text.
 fn scan_links(text: &str) -> Vec<LinkSpan> {
     let mut spans = Vec::new();
     let mut in_fence = false;
@@ -1292,14 +1294,12 @@ fn parse_link_at(text: &str, open: usize) -> Option<LinkSpan> {
     let url = destination
         .split(|c: char| c.is_ascii_whitespace())
         .next()?;
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return None;
-    }
+    let url = (url.starts_with("http://") || url.starts_with("https://")).then(|| url.to_string());
     Some(LinkSpan {
         open,
         label_end,
         end: j + 1,
-        url: url.to_string(),
+        url,
     })
 }
 
@@ -1308,7 +1308,6 @@ enum AnsiSeg<'a> {
     Text(&'a [u8]),
 }
 
-const UNDERLINE_ON: &[u8] = b"\x1b[4m";
 const LINK_STYLE_OFF: &[u8] = b"\x1b[24;39m";
 
 fn is_sgr(esc: &[u8]) -> bool {
@@ -1423,7 +1422,6 @@ fn rewrite_links(captured: &[u8], spans: &[LinkSpan]) -> Vec<u8> {
                 out.extend_from_slice(e);
                 if let (true, Some(style)) = (is_sgr(e), label_style) {
                     out.extend_from_slice(style);
-                    out.extend_from_slice(UNDERLINE_ON);
                 }
             }
             AnsiSeg::Text(t) => {
@@ -1439,12 +1437,13 @@ fn rewrite_links(captured: &[u8], spans: &[LinkSpan]) -> Vec<u8> {
                     let a = vis;
                     if let Some(s) = spans.get(si) {
                         if a == s.open {
-                            out.extend_from_slice(b"\x1b]8;;");
-                            out.extend_from_slice(s.url.as_bytes());
-                            out.extend_from_slice(b"\x1b\\");
+                            if let Some(url) = &s.url {
+                                out.extend_from_slice(b"\x1b]8;;");
+                                out.extend_from_slice(url.as_bytes());
+                                out.extend_from_slice(b"\x1b\\");
+                            }
                             let style = styles.get(si).and_then(|s| s.as_deref()).unwrap_or(b"");
                             out.extend_from_slice(style);
-                            out.extend_from_slice(UNDERLINE_ON);
                             label_style = Some(style);
                             p += 1;
                             vis += 1;
@@ -1453,7 +1452,9 @@ fn rewrite_links(captured: &[u8], spans: &[LinkSpan]) -> Vec<u8> {
                         if a == s.label_end {
                             out.extend_from_slice(LINK_STYLE_OFF);
                             label_style = None;
-                            out.extend_from_slice(b"\x1b]8;;\x1b\\");
+                            if s.url.is_some() {
+                                out.extend_from_slice(b"\x1b]8;;\x1b\\");
+                            }
                             drop_remaining = s.end - s.label_end;
                             si += 1;
                             continue;
@@ -2327,7 +2328,7 @@ mod tests {
         let spans = scan_links(text);
         assert_eq!(spans.len(), 1);
         let span = &spans[0];
-        assert_eq!(span.url, "https://example.com/item/1");
+        assert_eq!(span.url.as_deref(), Some("https://example.com/item/1"));
         assert_eq!(
             text.get(span.open + 1..span.label_end).unwrap(),
             "the ticket"
@@ -2338,16 +2339,22 @@ mod tests {
     #[test]
     fn scan_links_finds_multiple_links_in_order() {
         let text = "[one](http://a.com) mid [two](https://b.com/x_(y))\n";
-        let urls: Vec<String> = scan_links(text).into_iter().map(|s| s.url).collect();
+        let urls: Vec<String> = scan_links(text).into_iter().flat_map(|s| s.url).collect();
         assert_eq!(urls, ["http://a.com", "https://b.com/x_(y)"]);
     }
 
     #[test]
-    fn scan_links_ignores_relative_and_non_http_destinations() {
-        assert!(scan_links("[Title](/item/601)").is_empty());
-        assert!(scan_links("[doc](guide.md)").is_empty());
-        assert!(scan_links("[mail](mailto:a@b.c)").is_empty());
-        assert!(scan_links("[anchor](#section)").is_empty());
+    fn scan_links_finds_relative_destinations_but_gives_them_no_url() {
+        for text in [
+            "[Title](/item/601)",
+            "[doc](guide.md)",
+            "[mail](mailto:a@b.c)",
+            "[anchor](#section)",
+        ] {
+            let spans = scan_links(text);
+            assert_eq!(spans.len(), 1, "text={text}");
+            assert_eq!(spans[0].url, None, "text={text}");
+        }
     }
 
     #[test]
@@ -2356,7 +2363,7 @@ mod tests {
                     ```\n[fenced](https://example.com)\n```\n\
                     ~~~\n[also fenced](https://example.com)\n~~~\n\
                     [after](https://after.com)\n";
-        let urls: Vec<String> = scan_links(text).into_iter().map(|s| s.url).collect();
+        let urls: Vec<String> = scan_links(text).into_iter().flat_map(|s| s.url).collect();
         assert_eq!(urls, ["https://e.com", "https://after.com"]);
     }
 
@@ -2370,7 +2377,7 @@ mod tests {
     fn scan_links_uses_destination_before_optional_title() {
         let spans = scan_links("[label](https://example.com \"a title\")");
         assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].url, "https://example.com");
+        assert_eq!(spans[0].url.as_deref(), Some("https://example.com"));
     }
 
     #[test]
@@ -2394,10 +2401,7 @@ mod tests {
         let mut expected = Vec::new();
         expected.extend_from_slice(b"See \x1b[1m");
         expected.extend_from_slice(&osc8_open("https://example.com"));
-        expected.extend_from_slice(UNDERLINE_ON);
-        expected.extend_from_slice(b"lab\x1b[0m");
-        expected.extend_from_slice(UNDERLINE_ON);
-        expected.extend_from_slice(b"el");
+        expected.extend_from_slice(b"lab\x1b[0mel");
         expected.extend_from_slice(LINK_STYLE_OFF);
         expected.extend_from_slice(OSC8_CLOSE);
         expected.extend_from_slice(b" now.\n");
@@ -2415,12 +2419,27 @@ mod tests {
         expected.extend_from_slice(b"\x1b[31m");
         expected.extend_from_slice(&osc8_open("https://e.co"));
         expected.extend_from_slice(b"\x1b[4;35m");
-        expected.extend_from_slice(UNDERLINE_ON);
         expected.extend_from_slice(b"L");
         expected.extend_from_slice(LINK_STYLE_OFF);
         expected.extend_from_slice(OSC8_CLOSE);
         expected.extend_from_slice(b"\x1b[4;35m\x1b[0m\n");
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn rewrite_links_renders_a_relative_destination_without_osc8() {
+        let source = "See [the guides](/docs/guides) now.\n";
+        let captured = b"See \x1b[31m[the guides](/docs/guides)\x1b[0m now.\n";
+        let spans = scan_links(source);
+        let out = rewrite_links(captured, &spans);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"See \x1b[31m");
+        expected.extend_from_slice(b"\x1b[31m");
+        expected.extend_from_slice(b"the guides");
+        expected.extend_from_slice(LINK_STYLE_OFF);
+        expected.extend_from_slice(b"\x1b[0m now.\n");
+        assert_eq!(out, expected);
+        assert!(find_subslice(&out, OSC8_CLOSE).is_none());
     }
 
     #[test]
@@ -2433,13 +2452,11 @@ mod tests {
         expected.extend_from_slice(b"\x1b[32m");
         expected.extend_from_slice(&osc8_open("http://a.com"));
         expected.extend_from_slice(b"\x1b[32m");
-        expected.extend_from_slice(UNDERLINE_ON);
         expected.extend_from_slice(b"one");
         expected.extend_from_slice(LINK_STYLE_OFF);
         expected.extend_from_slice(OSC8_CLOSE);
         expected.extend_from_slice(b"\x1b[0m and ");
         expected.extend_from_slice(&osc8_open("https://b.com"));
-        expected.extend_from_slice(UNDERLINE_ON);
         expected.extend_from_slice(b"two");
         expected.extend_from_slice(LINK_STYLE_OFF);
         expected.extend_from_slice(OSC8_CLOSE);
@@ -2483,10 +2500,6 @@ mod tests {
                 label.starts_with(style),
                 "theme={theme} label did not open with the destination style"
             );
-            assert!(
-                label[style.len()..].starts_with(UNDERLINE_ON),
-                "theme={theme} underline missing after the destination style"
-            );
         }
     }
 
@@ -2515,7 +2528,7 @@ mod tests {
     }
 
     #[test]
-    fn table_cell_links_are_rewritten_relative_ones_stay_source_text() {
+    fn table_cell_links_are_rewritten_relative_ones_carry_no_osc8() {
         let lines = [
             "| Name | Link |",
             "| ---- | ---- |",
@@ -2525,7 +2538,8 @@ mod tests {
         let table_str = render_table(&lines);
         let out = render_markdown_raw(&table_str, "GitHub", true);
         let stripped = String::from_utf8(strip_ansi(&out)).unwrap();
-        assert!(stripped.contains("[Title](/item/601)"));
+        assert!(!stripped.contains("[Title](/item/601)"));
+        assert!(stripped.contains("Title"));
         assert!(!stripped.contains("[doc](https://example.com)"));
         assert!(stripped.contains("doc"));
         assert!(find_subslice(&out, &osc8_open("https://example.com")).is_some());
