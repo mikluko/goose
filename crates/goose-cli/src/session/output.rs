@@ -1309,7 +1309,38 @@ enum AnsiSeg<'a> {
 }
 
 const UNDERLINE_ON: &[u8] = b"\x1b[4m";
-const UNDERLINE_OFF: &[u8] = b"\x1b[24m";
+const LINK_STYLE_OFF: &[u8] = b"\x1b[24;39m";
+
+fn is_sgr(esc: &[u8]) -> bool {
+    esc.starts_with(b"\x1b[") && esc.ends_with(b"m")
+}
+
+/// The style the theme puts on each link's destination, read out of bat's own
+/// output. Every theme has an opinion about what a link looks like and spends
+/// it on the URL, which is the run the rewrite drops, so the label inherits it
+/// rather than keeping the colour of the `[]()` syntax around it.
+fn destination_styles(captured: &[u8], spans: &[LinkSpan]) -> Vec<Option<Vec<u8>>> {
+    let mut styles = vec![None; spans.len()];
+    let mut current: Option<Vec<u8>> = None;
+    let mut vis = 0usize;
+    let mut si = 0usize;
+    for seg in tokenize_ansi(captured) {
+        match seg {
+            AnsiSeg::Esc(e) if is_sgr(e) => current = Some(e.to_vec()),
+            AnsiSeg::Esc(_) => {}
+            AnsiSeg::Text(t) => {
+                for _ in 0..t.len() {
+                    if spans.get(si).is_some_and(|s| vis == s.label_end + 2) {
+                        styles[si] = current.clone().filter(|c| c != b"\x1b[0m");
+                        si += 1;
+                    }
+                    vis += 1;
+                }
+            }
+        }
+    }
+    styles
+}
 
 fn tokenize_ansi(out: &[u8]) -> Vec<AnsiSeg<'_>> {
     let mut segs = Vec::new();
@@ -1374,22 +1405,24 @@ fn rewrite_markdown_links(captured: &[u8], source: &str) -> Vec<u8> {
     rewrite_links(captured, &spans)
 }
 
-/// Walks the captured bytes by visible-text offset: at `[` emit the OSC 8
-/// open with the URL (dropping the bracket), copy the label through in its
-/// theme colour with an underline added, at `]` emit the OSC 8 close and drop
-/// `](url)`. The underline is re-asserted after every SGR inside the label,
-/// since the theme's own colour runs end in a reset that would drop it.
+/// Walks the captured bytes by visible-text offset: at `[` emit the OSC 8 open
+/// with the URL (dropping the bracket), copy the label through wearing the
+/// destination's style plus an underline, at `]` emit the OSC 8 close and drop
+/// `](url)`. The style is re-asserted after every SGR inside the label, since
+/// the theme's own colour runs end in a reset that would drop it mid-word.
 fn rewrite_links(captured: &[u8], spans: &[LinkSpan]) -> Vec<u8> {
+    let styles = destination_styles(captured, spans);
     let mut out = Vec::with_capacity(captured.len());
     let mut vis = 0usize;
     let mut si = 0usize;
     let mut drop_remaining = 0usize;
-    let mut in_label = false;
+    let mut label_style: Option<&[u8]> = None;
     for seg in tokenize_ansi(captured) {
         match seg {
             AnsiSeg::Esc(e) => {
                 out.extend_from_slice(e);
-                if in_label && e.starts_with(b"\x1b[") && e.ends_with(b"m") {
+                if let (true, Some(style)) = (is_sgr(e), label_style) {
+                    out.extend_from_slice(style);
                     out.extend_from_slice(UNDERLINE_ON);
                 }
             }
@@ -1409,15 +1442,17 @@ fn rewrite_links(captured: &[u8], spans: &[LinkSpan]) -> Vec<u8> {
                             out.extend_from_slice(b"\x1b]8;;");
                             out.extend_from_slice(s.url.as_bytes());
                             out.extend_from_slice(b"\x1b\\");
+                            let style = styles.get(si).and_then(|s| s.as_deref()).unwrap_or(b"");
+                            out.extend_from_slice(style);
                             out.extend_from_slice(UNDERLINE_ON);
-                            in_label = true;
+                            label_style = Some(style);
                             p += 1;
                             vis += 1;
                             continue;
                         }
                         if a == s.label_end {
-                            out.extend_from_slice(UNDERLINE_OFF);
-                            in_label = false;
+                            out.extend_from_slice(LINK_STYLE_OFF);
+                            label_style = None;
                             out.extend_from_slice(b"\x1b]8;;\x1b\\");
                             drop_remaining = s.end - s.label_end;
                             si += 1;
@@ -2363,9 +2398,28 @@ mod tests {
         expected.extend_from_slice(b"lab\x1b[0m");
         expected.extend_from_slice(UNDERLINE_ON);
         expected.extend_from_slice(b"el");
-        expected.extend_from_slice(UNDERLINE_OFF);
+        expected.extend_from_slice(LINK_STYLE_OFF);
         expected.extend_from_slice(OSC8_CLOSE);
         expected.extend_from_slice(b" now.\n");
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn rewrite_links_dresses_the_label_in_the_destination_style() {
+        let source = "[L](https://e.co)\n";
+        // The theme styles the destination and not the label, as most do.
+        let captured = b"\x1b[31m[L](\x1b[4;35mhttps://e.co\x1b[0m)\n";
+        let spans = scan_links(source);
+        let out = rewrite_links(captured, &spans);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"\x1b[31m");
+        expected.extend_from_slice(&osc8_open("https://e.co"));
+        expected.extend_from_slice(b"\x1b[4;35m");
+        expected.extend_from_slice(UNDERLINE_ON);
+        expected.extend_from_slice(b"L");
+        expected.extend_from_slice(LINK_STYLE_OFF);
+        expected.extend_from_slice(OSC8_CLOSE);
+        expected.extend_from_slice(b"\x1b[4;35m\x1b[0m\n");
         assert_eq!(out, expected);
     }
 
@@ -2378,15 +2432,16 @@ mod tests {
         let mut expected = Vec::new();
         expected.extend_from_slice(b"\x1b[32m");
         expected.extend_from_slice(&osc8_open("http://a.com"));
+        expected.extend_from_slice(b"\x1b[32m");
         expected.extend_from_slice(UNDERLINE_ON);
         expected.extend_from_slice(b"one");
-        expected.extend_from_slice(UNDERLINE_OFF);
+        expected.extend_from_slice(LINK_STYLE_OFF);
         expected.extend_from_slice(OSC8_CLOSE);
         expected.extend_from_slice(b"\x1b[0m and ");
         expected.extend_from_slice(&osc8_open("https://b.com"));
         expected.extend_from_slice(UNDERLINE_ON);
         expected.extend_from_slice(b"two");
-        expected.extend_from_slice(UNDERLINE_OFF);
+        expected.extend_from_slice(LINK_STYLE_OFF);
         expected.extend_from_slice(OSC8_CLOSE);
         expected.extend_from_slice(b"\n");
         assert_eq!(out, expected);
@@ -2408,6 +2463,29 @@ mod tests {
                 strip_ansi(&out[open_pos + open.len()..close_pos]),
                 b"the ticket",
                 "theme={theme}"
+            );
+        }
+    }
+
+    #[test]
+    fn rewritten_render_gives_the_label_the_theme_destination_style() {
+        // Dracula and zenburn both style a link destination and leave the
+        // label the colour of the surrounding syntax.
+        for (theme, style) in [
+            ("Dracula", b"\x1b[4;38;2;189;147;249m".as_slice()),
+            ("zenburn", b"\x1b[4;38;2;64;128;160m".as_slice()),
+        ] {
+            let out = render_markdown_raw("[the ticket](https://e.co)\n", theme, true);
+            let open = osc8_open("https://e.co");
+            let open_pos = find_subslice(&out, &open).expect("OSC 8 open");
+            let label = &out[open_pos + open.len()..];
+            assert!(
+                label.starts_with(style),
+                "theme={theme} label did not open with the destination style"
+            );
+            assert!(
+                label[style.len()..].starts_with(UNDERLINE_ON),
+                "theme={theme} underline missing after the destination style"
             );
         }
     }
