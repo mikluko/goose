@@ -1308,6 +1308,9 @@ enum AnsiSeg<'a> {
     Text(&'a [u8]),
 }
 
+const UNDERLINE_ON: &[u8] = b"\x1b[4m";
+const UNDERLINE_OFF: &[u8] = b"\x1b[24m";
+
 fn tokenize_ansi(out: &[u8]) -> Vec<AnsiSeg<'_>> {
     let mut segs = Vec::new();
     let mut i = 0;
@@ -1372,16 +1375,24 @@ fn rewrite_markdown_links(captured: &[u8], source: &str) -> Vec<u8> {
 }
 
 /// Walks the captured bytes by visible-text offset: at `[` emit the OSC 8
-/// open with the URL (dropping the bracket), copy the label through with its
-/// theme SGRs untouched, at `]` emit the OSC 8 close and drop `](url)`.
+/// open with the URL (dropping the bracket), copy the label through in its
+/// theme colour with an underline added, at `]` emit the OSC 8 close and drop
+/// `](url)`. The underline is re-asserted after every SGR inside the label,
+/// since the theme's own colour runs end in a reset that would drop it.
 fn rewrite_links(captured: &[u8], spans: &[LinkSpan]) -> Vec<u8> {
     let mut out = Vec::with_capacity(captured.len());
     let mut vis = 0usize;
     let mut si = 0usize;
     let mut drop_remaining = 0usize;
+    let mut in_label = false;
     for seg in tokenize_ansi(captured) {
         match seg {
-            AnsiSeg::Esc(e) => out.extend_from_slice(e),
+            AnsiSeg::Esc(e) => {
+                out.extend_from_slice(e);
+                if in_label && e.starts_with(b"\x1b[") && e.ends_with(b"m") {
+                    out.extend_from_slice(UNDERLINE_ON);
+                }
+            }
             AnsiSeg::Text(t) => {
                 let mut p = 0usize;
                 while p < t.len() {
@@ -1398,11 +1409,15 @@ fn rewrite_links(captured: &[u8], spans: &[LinkSpan]) -> Vec<u8> {
                             out.extend_from_slice(b"\x1b]8;;");
                             out.extend_from_slice(s.url.as_bytes());
                             out.extend_from_slice(b"\x1b\\");
+                            out.extend_from_slice(UNDERLINE_ON);
+                            in_label = true;
                             p += 1;
                             vis += 1;
                             continue;
                         }
                         if a == s.label_end {
+                            out.extend_from_slice(UNDERLINE_OFF);
+                            in_label = false;
                             out.extend_from_slice(b"\x1b]8;;\x1b\\");
                             drop_remaining = s.end - s.label_end;
                             si += 1;
@@ -2344,7 +2359,11 @@ mod tests {
         let mut expected = Vec::new();
         expected.extend_from_slice(b"See \x1b[1m");
         expected.extend_from_slice(&osc8_open("https://example.com"));
-        expected.extend_from_slice(b"lab\x1b[0mel");
+        expected.extend_from_slice(UNDERLINE_ON);
+        expected.extend_from_slice(b"lab\x1b[0m");
+        expected.extend_from_slice(UNDERLINE_ON);
+        expected.extend_from_slice(b"el");
+        expected.extend_from_slice(UNDERLINE_OFF);
         expected.extend_from_slice(OSC8_CLOSE);
         expected.extend_from_slice(b" now.\n");
         assert_eq!(out, expected);
@@ -2359,11 +2378,15 @@ mod tests {
         let mut expected = Vec::new();
         expected.extend_from_slice(b"\x1b[32m");
         expected.extend_from_slice(&osc8_open("http://a.com"));
+        expected.extend_from_slice(UNDERLINE_ON);
         expected.extend_from_slice(b"one");
+        expected.extend_from_slice(UNDERLINE_OFF);
         expected.extend_from_slice(OSC8_CLOSE);
         expected.extend_from_slice(b"\x1b[0m and ");
         expected.extend_from_slice(&osc8_open("https://b.com"));
+        expected.extend_from_slice(UNDERLINE_ON);
         expected.extend_from_slice(b"two");
+        expected.extend_from_slice(UNDERLINE_OFF);
         expected.extend_from_slice(OSC8_CLOSE);
         expected.extend_from_slice(b"\n");
         assert_eq!(out, expected);
