@@ -1036,7 +1036,10 @@ mod tests {
     // ===========================================
 
     fn count_subslice(haystack: &[u8], needle: &[u8]) -> usize {
-        haystack.windows(needle.len()).filter(|w| *w == needle).count()
+        haystack
+            .windows(needle.len())
+            .filter(|w| *w == needle)
+            .count()
     }
 
     /// A link arriving in halves must still render as exactly one OSC 8
