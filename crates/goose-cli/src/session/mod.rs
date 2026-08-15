@@ -4,6 +4,7 @@ pub mod editor;
 mod elicitation;
 mod input;
 mod output;
+pub use output::terminal_supports_hyperlinks;
 mod paste;
 pub mod streaming_buffer;
 mod task_execution_display;
