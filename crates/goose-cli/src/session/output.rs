@@ -1104,28 +1104,318 @@ fn print_markdown(content: &str, theme: Theme) {
 
 /// Renders markdown content using bat (no table processing)
 ///
-/// The printer is cached per thread because `PrettyPrinter::new()`
-/// deserializes bat's bundled syntax/theme assets; `print()` drains the
-/// queued inputs but leaves the printer reusable.
+/// The highlighting assets are cached per thread because
+/// `HighlightingAssets::from_binary()` deserializes bat's bundled
+/// syntax/theme assets; the per-call `Config` produces byte-identical output
+/// to the `PrettyPrinter` this replaced (probe-verified across all three
+/// themes).
 fn print_markdown_raw(content: &str, theme: Theme) {
-    use std::cell::RefCell;
-    thread_local! {
-        static PRINTER: RefCell<bat::PrettyPrinter<'static>> =
-            RefCell::new(bat::PrettyPrinter::new());
+    let bytes = render_markdown_raw(content, &theme.as_str(), terminal_supports_hyperlinks());
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(&bytes).unwrap();
+    stdout.flush().unwrap();
+}
+
+/// Highlights `content` with bat and, when `hyperlinks` is set, rewrites
+/// inline http(s) links as OSC 8 hyperlinks showing their label alone.
+fn render_markdown_raw(content: &str, theme: &str, hyperlinks: bool) -> Vec<u8> {
+    let captured = highlight_markdown(content, theme);
+    if hyperlinks {
+        rewrite_markdown_links(&captured, content)
+    } else {
+        captured
     }
-    PRINTER.with(|printer| {
-        printer
-            .borrow_mut()
-            .input(bat::Input::from_reader(Box::new(std::io::Cursor::new(
-                content.as_bytes().to_vec(),
-            ))))
-            .theme(theme.as_str())
-            .colored_output(env_no_color())
-            .language("Markdown")
-            .wrapping_mode(WrappingMode::NoWrapping(true))
-            .print()
-            .unwrap();
-    });
+}
+
+fn highlight_markdown(content: &str, theme: &str) -> Vec<u8> {
+    use bat::assets::HighlightingAssets;
+    use bat::config::Config as BatConfig;
+    use bat::controller::Controller;
+    use bat::output::OutputHandle;
+    thread_local! {
+        static ASSETS: HighlightingAssets = HighlightingAssets::from_binary();
+    }
+    let config = BatConfig {
+        language: Some("Markdown"),
+        colored_output: env_no_color(),
+        true_color: true,
+        term_width: Term::stdout().size().1 as usize,
+        wrapping_mode: WrappingMode::NoWrapping(true),
+        theme: theme.to_string(),
+        ..Default::default()
+    };
+    ASSETS.with(|assets| {
+        let controller = Controller::new(&config, assets);
+        let input =
+            bat::Input::from_reader(Box::new(std::io::Cursor::new(content.as_bytes().to_vec())));
+        let mut buf: Vec<u8> = Vec::new();
+        {
+            let mut handle = OutputHandle::IoWrite(&mut buf);
+            controller
+                .run(vec![input.into()], Some(&mut handle))
+                .unwrap();
+        }
+        buf
+    })
+}
+
+/// An inline http(s) link in the markdown source: `[` at `open`, label up to
+/// `label_end` (the `]`), and the whole construct ending just past `)` at
+/// `end`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkSpan {
+    open: usize,
+    label_end: usize,
+    end: usize,
+    url: String,
+}
+
+/// Finds inline http(s) links in markdown source, skipping inline code spans
+/// and fenced code blocks, where a link is literal text. Relative and
+/// non-http(s) destinations are skipped: a terminal hands the destination to
+/// the system opener, which has no base to resolve them against.
+fn scan_links(text: &str) -> Vec<LinkSpan> {
+    let mut spans = Vec::new();
+    let mut in_fence = false;
+    let mut region_start = 0usize;
+    let mut pos = 0usize;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if in_fence {
+                in_fence = false;
+                region_start = pos + line.len();
+            } else {
+                let region = text.get(region_start..pos).unwrap_or_default();
+                scan_link_region(region, region_start, &mut spans);
+                in_fence = true;
+            }
+        }
+        pos += line.len();
+    }
+    if !in_fence {
+        let region = text.get(region_start..).unwrap_or_default();
+        scan_link_region(region, region_start, &mut spans);
+    }
+    spans
+}
+
+fn scan_link_region(region: &str, base: usize, spans: &mut Vec<LinkSpan>) {
+    let b = region.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'`' => {
+                let run = b[i..].iter().take_while(|&&c| c == b'`').count();
+                let mut j = i + run;
+                while j < b.len() {
+                    if b[j] == b'`' && b[j..].iter().take_while(|&&c| c == b'`').count() == run {
+                        j += run;
+                        break;
+                    }
+                    j += 1;
+                }
+                i = j.max(i + run);
+            }
+            b'[' => {
+                if let Some(span) = parse_link_at(region, i) {
+                    i = span.end;
+                    spans.push(LinkSpan {
+                        open: span.open + base,
+                        label_end: span.label_end + base,
+                        end: span.end + base,
+                        url: span.url,
+                    });
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn parse_link_at(text: &str, open: usize) -> Option<LinkSpan> {
+    let b = text.as_bytes();
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            b'\n' => return None,
+            _ => {}
+        }
+        i += 1;
+    }
+    if i >= b.len() || i + 1 >= b.len() || b[i + 1] != b'(' {
+        return None;
+    }
+    let label_end = i;
+    if label_end == open + 1 {
+        return None;
+    }
+    let dest_start = i + 2;
+    let mut j = dest_start;
+    let mut parens = 1usize;
+    while j < b.len() {
+        match b[j] {
+            b'(' => parens += 1,
+            b')' => {
+                parens -= 1;
+                if parens == 0 {
+                    break;
+                }
+            }
+            b'\n' => return None,
+            _ => {}
+        }
+        j += 1;
+    }
+    if j >= b.len() || j == dest_start {
+        return None;
+    }
+    let destination = text.get(dest_start..j)?;
+    let url = destination
+        .split(|c: char| c.is_ascii_whitespace())
+        .next()?;
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return None;
+    }
+    Some(LinkSpan {
+        open,
+        label_end,
+        end: j + 1,
+        url: url.to_string(),
+    })
+}
+
+enum AnsiSeg<'a> {
+    Esc(&'a [u8]),
+    Text(&'a [u8]),
+}
+
+fn tokenize_ansi(out: &[u8]) -> Vec<AnsiSeg<'_>> {
+    let mut segs = Vec::new();
+    let mut i = 0;
+    while i < out.len() {
+        if out[i] == 0x1b {
+            let start = i;
+            i += 1;
+            if i < out.len() && out[i] == b'[' {
+                i += 1;
+                while i < out.len() && !(0x40..=0x7e).contains(&out[i]) {
+                    i += 1;
+                }
+                i += 1;
+            } else if i < out.len() && out[i] == b']' {
+                i += 1;
+                while i < out.len() {
+                    if out[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if out[i] == 0x1b && i + 1 < out.len() && out[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            segs.push(AnsiSeg::Esc(&out[start..i]));
+        } else {
+            let start = i;
+            while i < out.len() && out[i] != 0x1b {
+                i += 1;
+            }
+            segs.push(AnsiSeg::Text(&out[start..i]));
+        }
+    }
+    segs
+}
+
+fn strip_ansi(out: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::new();
+    for seg in tokenize_ansi(out) {
+        if let AnsiSeg::Text(t) = seg {
+            plain.extend_from_slice(t);
+        }
+    }
+    plain
+}
+
+/// Rewrites the links `scan_links` found in `source` into OSC 8 hyperlinks
+/// inside bat's highlighted output. The rewrite stands on bat reproducing the
+/// input byte-for-byte once escape sequences are stripped; on any mismatch
+/// the captured bytes pass through unmodified rather than mangling the text.
+fn rewrite_markdown_links(captured: &[u8], source: &str) -> Vec<u8> {
+    let spans = scan_links(source);
+    if spans.is_empty() || strip_ansi(captured) != source.as_bytes() {
+        return captured.to_vec();
+    }
+    rewrite_links(captured, &spans)
+}
+
+/// Walks the captured bytes by visible-text offset: at `[` emit the OSC 8
+/// open with the URL (dropping the bracket), copy the label through with its
+/// theme SGRs untouched, at `]` emit the OSC 8 close and drop `](url)`.
+fn rewrite_links(captured: &[u8], spans: &[LinkSpan]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(captured.len());
+    let mut vis = 0usize;
+    let mut si = 0usize;
+    let mut drop_remaining = 0usize;
+    for seg in tokenize_ansi(captured) {
+        match seg {
+            AnsiSeg::Esc(e) => out.extend_from_slice(e),
+            AnsiSeg::Text(t) => {
+                let mut p = 0usize;
+                while p < t.len() {
+                    if drop_remaining > 0 {
+                        let skip = drop_remaining.min(t.len() - p);
+                        p += skip;
+                        vis += skip;
+                        drop_remaining -= skip;
+                        continue;
+                    }
+                    let a = vis;
+                    if let Some(s) = spans.get(si) {
+                        if a == s.open {
+                            out.extend_from_slice(b"\x1b]8;;");
+                            out.extend_from_slice(s.url.as_bytes());
+                            out.extend_from_slice(b"\x1b\\");
+                            p += 1;
+                            vis += 1;
+                            continue;
+                        }
+                        if a == s.label_end {
+                            out.extend_from_slice(b"\x1b]8;;\x1b\\");
+                            drop_remaining = s.end - s.label_end;
+                            si += 1;
+                            continue;
+                        }
+                    }
+                    let boundary = match spans.get(si) {
+                        Some(s) if s.open < a && a < s.label_end => s.label_end,
+                        Some(s) => s.open,
+                        None => usize::MAX,
+                    };
+                    let take = boundary.saturating_sub(a).clamp(1, t.len() - p);
+                    out.extend_from_slice(&t[p..p + take]);
+                    p += take;
+                    vis += take;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn extract_markdown_table(content: &str) -> Option<(String, Vec<&str>, &str)> {
@@ -1210,6 +1500,10 @@ fn extract_markdown_table(content: &str) -> Option<(String, Vec<&str>, &str)> {
 }
 
 fn print_table(table_lines: &[&str], theme: Theme) {
+    print_markdown_raw(&render_table(table_lines), theme);
+}
+
+fn render_table(table_lines: &[&str]) -> String {
     use comfy_table::{presets, Cell, CellAlignment, ContentArrangement, Table};
 
     let mut table = Table::new();
@@ -1289,8 +1583,7 @@ fn print_table(table_lines: &[&str], theme: Theme) {
         table.add_row(cells);
     }
 
-    let table_str = table.to_string();
-    print_markdown_raw(&table_str, theme);
+    table.to_string()
 }
 
 const INDENT: &str = "    ";
@@ -1936,5 +2229,175 @@ mod tests {
             None,
             env_with(&[("TERM", "xterm-kitty")])
         ));
+    }
+
+    fn osc8_open(url: &str) -> Vec<u8> {
+        format!("\x1b]8;;{url}\x1b\\").into_bytes()
+    }
+
+    const OSC8_CLOSE: &[u8] = b"\x1b]8;;\x1b\\";
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    #[test]
+    fn scan_links_finds_inline_http_links() {
+        let text = "See [the ticket](https://example.com/item/1) now.\n";
+        let spans = scan_links(text);
+        assert_eq!(spans.len(), 1);
+        let span = &spans[0];
+        assert_eq!(span.url, "https://example.com/item/1");
+        assert_eq!(
+            text.get(span.open + 1..span.label_end).unwrap(),
+            "the ticket"
+        );
+        assert_eq!(text.get(span.end - 1..span.end).unwrap(), ")");
+    }
+
+    #[test]
+    fn scan_links_finds_multiple_links_in_order() {
+        let text = "[one](http://a.com) mid [two](https://b.com/x_(y))\n";
+        let urls: Vec<String> = scan_links(text).into_iter().map(|s| s.url).collect();
+        assert_eq!(urls, ["http://a.com", "https://b.com/x_(y)"]);
+    }
+
+    #[test]
+    fn scan_links_ignores_relative_and_non_http_destinations() {
+        assert!(scan_links("[Title](/item/601)").is_empty());
+        assert!(scan_links("[doc](guide.md)").is_empty());
+        assert!(scan_links("[mail](mailto:a@b.c)").is_empty());
+        assert!(scan_links("[anchor](#section)").is_empty());
+    }
+
+    #[test]
+    fn scan_links_skips_code_spans_and_fenced_blocks() {
+        let text = "`[not a link](https://example.com)` and [real](https://e.com)\n\
+                    ```\n[fenced](https://example.com)\n```\n\
+                    ~~~\n[also fenced](https://example.com)\n~~~\n\
+                    [after](https://after.com)\n";
+        let urls: Vec<String> = scan_links(text).into_iter().map(|s| s.url).collect();
+        assert_eq!(urls, ["https://e.com", "https://after.com"]);
+    }
+
+    #[test]
+    fn scan_links_skips_empty_label_and_empty_destination() {
+        assert!(scan_links("[](https://example.com)").is_empty());
+        assert!(scan_links("[label]()").is_empty());
+    }
+
+    #[test]
+    fn scan_links_uses_destination_before_optional_title() {
+        let spans = scan_links("[label](https://example.com \"a title\")");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].url, "https://example.com");
+    }
+
+    #[test]
+    fn scan_links_handles_nested_brackets_in_label() {
+        let text = "[a [b] c](https://example.com)";
+        let spans = scan_links(text);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            text.get(spans[0].open + 1..spans[0].label_end).unwrap(),
+            "a [b] c"
+        );
+    }
+
+    #[test]
+    fn rewrite_links_emits_osc8_around_label_and_drops_source_syntax() {
+        let source = "See [label](https://example.com) now.\n";
+        // Synthetic highlighted stream: SGRs interleaved inside the label.
+        let captured = b"See \x1b[1m[lab\x1b[0mel](https://example.com) now.\n";
+        let spans = scan_links(source);
+        let out = rewrite_links(captured, &spans);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"See \x1b[1m");
+        expected.extend_from_slice(&osc8_open("https://example.com"));
+        expected.extend_from_slice(b"lab\x1b[0mel");
+        expected.extend_from_slice(OSC8_CLOSE);
+        expected.extend_from_slice(b" now.\n");
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn rewrite_links_handles_multiple_links() {
+        let source = "[one](http://a.com) and [two](https://b.com)\n";
+        let captured = b"\x1b[32m[one](http://a.com)\x1b[0m and [two](https://b.com)\n";
+        let spans = scan_links(source);
+        let out = rewrite_links(captured, &spans);
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"\x1b[32m");
+        expected.extend_from_slice(&osc8_open("http://a.com"));
+        expected.extend_from_slice(b"one");
+        expected.extend_from_slice(OSC8_CLOSE);
+        expected.extend_from_slice(b"\x1b[0m and ");
+        expected.extend_from_slice(&osc8_open("https://b.com"));
+        expected.extend_from_slice(b"two");
+        expected.extend_from_slice(OSC8_CLOSE);
+        expected.extend_from_slice(b"\n");
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn rewritten_render_wraps_label_in_osc8_across_themes() {
+        let source = "See [the ticket](https://example.com/item/1) now.\n";
+        for theme in ["GitHub", "zenburn", "base16"] {
+            let out = render_markdown_raw(source, theme, true);
+            assert_eq!(strip_ansi(&out), b"See the ticket now.\n", "theme={theme}");
+            let open = osc8_open("https://example.com/item/1");
+            let open_pos = find_subslice(&out, &open)
+                .unwrap_or_else(|| panic!("OSC 8 open missing, theme={theme}"));
+            let close_pos = find_subslice(&out, OSC8_CLOSE)
+                .unwrap_or_else(|| panic!("OSC 8 close missing, theme={theme}"));
+            assert!(open_pos < close_pos, "theme={theme}");
+            assert_eq!(
+                strip_ansi(&out[open_pos + open.len()..close_pos]),
+                b"the ticket",
+                "theme={theme}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_with_hyperlinks_off_is_bat_output_unchanged() {
+        let source = "See [the ticket](https://example.com/item/1) now.\n";
+        let out = render_markdown_raw(source, "GitHub", false);
+        assert_eq!(out, highlight_markdown(source, "GitHub"));
+        assert_eq!(strip_ansi(&out), source.as_bytes());
+        assert!(find_subslice(&out, b"\x1b]8;").is_none());
+    }
+
+    #[test]
+    fn render_with_hyperlinks_on_but_no_links_is_bat_output_unchanged() {
+        let source = "No links here, just **bold** text.\n";
+        let out = render_markdown_raw(source, "GitHub", true);
+        assert_eq!(out, highlight_markdown(source, "GitHub"));
+        assert!(find_subslice(&out, b"\x1b]8;").is_none());
+    }
+
+    #[test]
+    fn invariant_guard_passes_captured_bytes_through_on_mismatch() {
+        let source = "See [label](https://example.com)\n";
+        let captured: &[u8] = b"different visible text\n";
+        assert_eq!(rewrite_markdown_links(captured, source), captured);
+    }
+
+    #[test]
+    fn table_cell_links_are_rewritten_relative_ones_stay_source_text() {
+        let lines = [
+            "| Name | Link |",
+            "| ---- | ---- |",
+            "| rel | [Title](/item/601) |",
+            "| abs | [doc](https://example.com) |",
+        ];
+        let table_str = render_table(&lines);
+        let out = render_markdown_raw(&table_str, "GitHub", true);
+        let stripped = String::from_utf8(strip_ansi(&out)).unwrap();
+        assert!(stripped.contains("[Title](/item/601)"));
+        assert!(!stripped.contains("[doc](https://example.com)"));
+        assert!(stripped.contains("doc"));
+        assert!(find_subslice(&out, &osc8_open("https://example.com")).is_some());
+        assert!(find_subslice(&out, b"\x1b]8;;/item/601").is_none());
     }
 }
