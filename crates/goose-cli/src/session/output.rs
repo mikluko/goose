@@ -1118,7 +1118,7 @@ fn print_markdown_raw(content: &str, theme: Theme) {
 
 /// Highlights `content` with bat and, when `hyperlinks` is set, rewrites
 /// inline http(s) links as OSC 8 hyperlinks showing their label alone.
-fn render_markdown_raw(content: &str, theme: &str, hyperlinks: bool) -> Vec<u8> {
+pub(super) fn render_markdown_raw(content: &str, theme: &str, hyperlinks: bool) -> Vec<u8> {
     let captured = highlight_markdown(content, theme);
     if hyperlinks {
         rewrite_markdown_links(&captured, content)
@@ -1342,7 +1342,7 @@ fn tokenize_ansi(out: &[u8]) -> Vec<AnsiSeg<'_>> {
     segs
 }
 
-fn strip_ansi(out: &[u8]) -> Vec<u8> {
+pub(super) fn strip_ansi(out: &[u8]) -> Vec<u8> {
     let mut plain = Vec::new();
     for seg in tokenize_ansi(out) {
         if let AnsiSeg::Text(t) = seg {

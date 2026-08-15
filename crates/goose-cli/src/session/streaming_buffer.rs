@@ -1030,4 +1030,97 @@ mod tests {
             );
         }
     }
+
+    // ===========================================
+    // OSC 8 hyperlinks through the streaming funnel
+    // ===========================================
+
+    fn count_subslice(haystack: &[u8], needle: &[u8]) -> usize {
+        haystack.windows(needle.len()).filter(|w| *w == needle).count()
+    }
+
+    /// A link arriving in halves must still render as exactly one OSC 8
+    /// hyperlink: the buffer drains only at a clean parse state, so every
+    /// piece handed to the printer carries any link it starts whole. The
+    /// failure this guards against is a hyperlink opened in one rendered
+    /// piece and closed in the next, which leaves every following line
+    /// clickable.
+    #[test_case(
+        &["Check [the docs](https://doc", "s.rs) for more.\nNext line.\n"],
+        "https://docs.rs",
+        "the docs"
+        ; "link url split mid-host"
+    )]
+    #[test_case(
+        &["See [lab", "el](", "https://example.com", ") done.\nPlain after.\n"],
+        "https://example.com",
+        "label"
+        ; "split at every link boundary"
+    )]
+    #[test_case(
+        &["A [", "link](https://example.com) rest\n"],
+        "https://example.com",
+        "link"
+        ; "split right after the open bracket"
+    )]
+    #[test_case(
+        &["tail [end](https://e.com)"],
+        "https://e.com",
+        "end"
+        ; "link at end of stream flushed without newline"
+    )]
+    fn streamed_link_renders_exactly_one_osc8_pair(chunks: &[&str], url: &str, label: &str) {
+        let open = format!("\x1b]8;;{url}\x1b\\").into_bytes();
+        const CLOSE: &[u8] = b"\x1b]8;;\x1b\\";
+
+        let mut all: Vec<u8> = Vec::new();
+        for piece in stream(chunks) {
+            let rendered = crate::session::output::render_markdown_raw(&piece, "GitHub", true);
+            assert_eq!(
+                count_subslice(&rendered, &open),
+                count_subslice(&rendered, CLOSE),
+                "rendered piece opens a hyperlink it does not close: {piece:?}"
+            );
+            all.extend_from_slice(&rendered);
+        }
+
+        assert_eq!(count_subslice(&all, &open), 1, "exactly one OSC 8 open");
+        assert_eq!(count_subslice(&all, CLOSE), 1, "exactly one OSC 8 close");
+        let open_pos = all
+            .windows(open.len())
+            .position(|w| w == open.as_slice())
+            .expect("OSC 8 open present");
+        let close_pos = all
+            .windows(CLOSE.len())
+            .position(|w| w == CLOSE)
+            .expect("OSC 8 close present");
+        assert!(open_pos < close_pos, "open precedes close");
+        assert_eq!(
+            crate::session::output::strip_ansi(&all[open_pos + open.len()..close_pos]),
+            label.as_bytes(),
+            "the label alone sits between open and close"
+        );
+    }
+
+    /// The same funnel with the gate off must emit the source look
+    /// unchanged: no OSC 8 bytes anywhere, however the link was chunked.
+    #[test]
+    fn streamed_link_with_hyperlinks_off_emits_no_osc8() {
+        let chunks: Vec<&str> = "See [docs](https://docs.rs) now.\nAfter.\n"
+            .as_bytes()
+            .chunks(1)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        let mut all: Vec<u8> = Vec::new();
+        for piece in stream(&chunks) {
+            all.extend_from_slice(&crate::session::output::render_markdown_raw(
+                &piece, "GitHub", false,
+            ));
+        }
+        assert_eq!(count_subslice(&all, b"\x1b]8;"), 0);
+        assert_eq!(
+            crate::session::output::strip_ansi(&all),
+            b"See [docs](https://docs.rs) now.\nAfter.\n"
+        );
+    }
 }
